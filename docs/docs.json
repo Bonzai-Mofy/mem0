@@ -46,6 +46,7 @@
                     "group": "Core Concepts",
                     "icon": "brain",
                     "pages": [
+                      "core-concepts/autonomous-memory",
                       "core-concepts/memory-types",
                       "core-concepts/memory-operations/add",
                       "core-concepts/memory-operations/search",

@@ -1,0 +1,146 @@
+---
+title: Autonomous Memory Layer for Mem0 OSS
+description: "Design a self-managing memory layer that scores conversations, extracts key points, and writes them to Mem0 automatically."
+icon: "sparkles"
+iconType: "solid"
+---
+
+# Build an autonomous memory layer on top of Mem0
+
+Mem0 OSS already gives you explicit `add`, `search`, `update`, and `delete` primitives. You can layer an autonomous pipeline on top so memories are captured without manual save calls. The pattern mirrors what proprietary products offer—continuous scoring, extraction, deduplication, and background writes—while staying fully self-hosted.
+
+## Why do this?
+
+- Reduce dropped context: user preferences, goals, and constraints are persisted even if a developer forgets to call `add`.
+- Lower latency for assistants: extraction runs off the critical path in background tasks.
+- Keep control: you choose the LLM, thresholds, and storage policies while reusing Mem0's vector/graph backends.
+
+## Architecture at a glance
+
+```mermaid
+graph LR
+  A[Conversation stream] --> B[Message hook]
+  B --> C[Importance scorer]
+  C -->|score > threshold| D[Structured extractor]
+  D --> E[Deduplicator]
+  E -->|new| F[Mem0 writer]
+```
+
+1. **Message hook** – intercept every incoming/outgoing message (middleware in your chat server or agent runtime).
+2. **Importance scorer** – cheap model (e.g., Claude Haiku or Gemini Flash) rates whether a message contains memorable info.
+3. **Structured extractor** – LLM turns high-scoring snippets into typed facts (preference, fact, goal, context, relationship).
+4. **Deduplicator** – run a short Mem0 `search` for similarity to avoid clutter.
+5. **Mem0 writer** – call `Memory.add` with `user_id`/`session_id` plus categories/metadata.
+
+## Suggested data contract
+
+Represent extracted items with clear types so downstream retrieval can filter intelligently.
+
+```json
+[
+  {
+    "category": "preference | fact | goal | relationship | context",
+    "content": "Labeled, concise statement to store",
+    "evidence": "Conversation span that supports the claim",
+    "confidence": 0.0,
+    "metadata": {
+      "source_message_id": "uuid",
+      "timestamp": "ISO8601",
+      "session_id": "active-session",
+      "expires_at": "optional ISO8601"  // useful for time-boxed tasks
+    }
+  }
+]
+```
+
+Use `metadata` to route items into Mem0's graph store (e.g., `relationship` edges) or to set TTL-like expiry behavior in your application.
+
+## Scoring and extraction loop (Python sketch)
+
+```python
+import asyncio
+from mem0 import AutonomousMemory, AutonomousMemoryConfig, Memory
+
+class AutonomousMem0:
+    def __init__(self, memory: Memory, llm, threshold: float = 0.7, buffer_limit: int = 10):
+        self.memory = memory
+        self.llm = llm
+        self.threshold = threshold
+        self.buffer = []
+        self.buffer_limit = buffer_limit
+
+    async def on_message(self, message: str, user_id: str, role: str = "user", session_id: str | None = None):
+        self.buffer.append({"role": role, "content": message})
+        if len(self.buffer) > self.buffer_limit:
+            self.buffer.pop(0)
+        if role == "user":
+            asyncio.create_task(self._process(message, user_id, session_id))
+
+    async def _process(self, message: str, user_id: str, session_id: str | None):
+        score = await self.llm.score(message)
+        if score < self.threshold:
+            return
+        items = await self.llm.extract(self.buffer[-5:])
+        for item in items:
+            if not self._is_duplicate(item["content"], user_id, session_id):
+                self.memory.add(
+                    [item["content"]],
+                    user_id=user_id,
+                    session_id=session_id,
+                    metadata={
+                        "category": item.get("category"),
+                        "confidence": item.get("confidence"),
+                        "evidence": item.get("evidence"),
+                    },
+                )
+
+    def _is_duplicate(self, content: str, user_id: str, session_id: str | None):
+        results = self.memory.search(content, user_id=user_id, session_id=session_id, limit=1)
+        return results and results[0].get("score", 0) > 0.9
+```
+
+## Reference implementation
+
+`mem0.autonomous.AutonomousMemory` packages the scorer → extractor → deduplicator → writer loop so you can drop it into a
+conversation pipeline today. It reuses your existing Mem0 client and LLM instance and runs scoring/extraction in background
+tasks to keep latency low.
+
+```python
+from mem0 import AutonomousMemory, AutonomousMemoryConfig, Memory
+
+memory = Memory()
+autonomous_memory = AutonomousMemory(
+    memory,
+    memory.llm,  # reuse the same provider Mem0 is configured with
+    config=AutonomousMemoryConfig(importance_threshold=0.65, buffer_size=12, context_window=6),
+)
+
+# In your chat handler
+await autonomous_memory.on_message("I love dark mode", user_id="user-123")
+# ... later in tests or shutdown hooks you can flush background tasks
+await autonomous_memory.wait_for_pending()
+```
+
+## Operational guidance
+
+- **Keep the main path fast:** run scoring/extraction in background tasks or workers so chat latency stays low.
+- **Tune thresholds per surface:** lower scores for onboarding flows; higher scores for casual chat to avoid noise.
+- **Deduplicate aggressively:** search before writes and normalize statements (lowercase, remove filler) to avoid near-duplicates.
+- **Handle updates:** when a preference flips (e.g., "no longer likes dark mode"), write a replacement with `metadata` indicating it supersedes the prior item.
+- **Batch when possible:** every 3–5 user messages, process the buffer as a mini-document to reduce LLM calls.
+- **Monitor cost:** Haiku-level models keep extraction under a few cents per thousand turns; log token usage and adjust thresholds accordingly.
+
+## Where this lives in your stack
+
+- **Middleware** inside a FastAPI/Next.js route that handles chat events.
+- **Agent toolkit** wrapper that subscribes to `on_message` and handles saving automatically.
+- **Worker queue** (Celery/Sidekiq/BullMQ) that receives conversation chunks and writes memories asynchronously.
+
+## Contribution idea for Mem0 OSS
+
+1. Package the scorer/extractor/dedup/writer loop as an optional module under `openmemory/` or `mem0`.
+2. Ship a config file (thresholds, model names, batch size) and example middleware for Python and TypeScript SDKs.
+3. Add tests around deduplication and category tagging to ensure deterministic behavior with mocked LLM outputs.
+4. Document governance hooks (PII redaction, opt-in flags) so self-hosted deployments stay compliant.
+
+This approach keeps Mem0 purely open source while delivering an autonomous memory layer comparable to commercial offerings—and you stay in control of models, costs, and data residency.
